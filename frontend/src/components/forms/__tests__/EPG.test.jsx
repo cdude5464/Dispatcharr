@@ -20,6 +20,10 @@ vi.mock('@mantine/form', () => ({
       source_type: 'xmltv',
       url: '',
       api_key: '',
+      sd_username: '',
+      sd_password: '',
+      sd_lineups: '',
+      sd_fetch_days: 2,
       is_active: true,
       refresh_interval: 24,
       cron_expression: '',
@@ -150,6 +154,35 @@ vi.mock('@mantine/core', async () => ({
       onChange={(e) => onChange?.(Number(e.target.value))}
     />
   ),
+  PasswordInput: ({
+    label,
+    value,
+    onChange,
+    placeholder,
+    error,
+    id,
+    name,
+    required,
+  }) => (
+    <div>
+      <label htmlFor={id || name}>{label}</label>
+      <input
+        id={id || name}
+        type="password"
+        data-testid={`input-${label?.toString().toLowerCase().replace(/\s+/g, '-')}`}
+        value={value ?? ''}
+        placeholder={placeholder}
+        required={required}
+        onChange={(e) =>
+          onChange?.({
+            target: { value: e.target.value },
+            currentTarget: { value: e.target.value },
+          })
+        }
+      />
+      {error && <span data-testid="input-error">{error}</span>}
+    </div>
+  ),
   Stack: ({ children }) => <div>{children}</div>,
   Text: ({ children, size, c, fw }) => (
     <span data-size={size} data-color={c} data-fw={fw}>
@@ -198,6 +231,12 @@ const makeEPG = (overrides = {}) => ({
   source_type: 'xmltv',
   url: 'http://example.com/epg.xml',
   api_key: 'abc123',
+  custom_properties: {
+    username: 'sd-user',
+    password: 'sd-pass',
+    lineups: ['USA-TEST-1-X', 'USA-TEST-2-X'],
+    fetch_days: 3,
+  },
   is_active: true,
   refresh_interval: 24,
   cron_expression: '',
@@ -370,13 +409,28 @@ describe('EPG', () => {
 
     it('hides API key input when source type is xmltv', () => {
       render(<EPG {...defaultProps()} />);
-      expect(screen.queryByTestId('input-api-key')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('input-username')).not.toBeInTheDocument();
     });
 
-    it('shows API key input when source type requires it', () => {
+    it('hides URL input when source type is schedules_direct', () => {
       const epg = makeEPG({ source_type: 'schedules_direct' });
       render(<EPG {...defaultProps({ epg })} />);
-      expect(screen.getByTestId('input-api-key')).toBeInTheDocument();
+      expect(screen.queryByTestId('input-url')).not.toBeInTheDocument();
+    });
+
+    it('shows Schedules Direct fields when source type requires it', () => {
+      const epg = makeEPG({ source_type: 'schedules_direct' });
+      render(<EPG {...defaultProps({ epg })} />);
+      expect(screen.getByTestId('input-username')).toBeInTheDocument();
+      expect(screen.getByTestId('input-password')).toBeInTheDocument();
+      expect(screen.getByTestId('input-lineups')).toBeInTheDocument();
+      expect(screen.getByTestId('number-fetch-days')).toBeInTheDocument();
+    });
+
+    it('does not prefill the Schedules Direct password when editing', () => {
+      const epg = makeEPG({ source_type: 'schedules_direct' });
+      render(<EPG {...defaultProps({ epg })} />);
+      expect(screen.getByTestId('input-password')).toHaveValue('');
     });
   });
 
@@ -447,6 +501,113 @@ describe('EPG', () => {
       fireEvent.click(screen.getByText('Create EPG Source'));
       await waitFor(() => {
         expect(capturedValues?.cron_expression ?? '').toBe('');
+      });
+    });
+
+    it('maps Schedules Direct fields into custom_properties on submit', async () => {
+      const values = {
+        name: 'Schedules Direct',
+        source_type: 'schedules_direct',
+        url: '',
+        api_key: '',
+        sd_username: 'sd-user',
+        sd_password: 'sd-pass',
+        sd_lineups: 'USA-TEST-1-X, USA-TEST-2-X',
+        sd_fetch_days: 4,
+        is_active: true,
+        refresh_interval: 24,
+        cron_expression: '',
+        priority: 0,
+      };
+      vi.mocked(useForm).mockReturnValueOnce({
+        key: vi.fn(),
+        getValues: vi.fn(() => values),
+        setValues: vi.fn((v) => Object.assign(values, v)),
+        setFieldValue: vi.fn((field, value) => {
+          values[field] = value;
+        }),
+        reset: vi.fn(),
+        submitting: false,
+        onSubmit: vi.fn((h) => (e) => {
+          e?.preventDefault?.();
+          h({ ...values });
+        }),
+        getInputProps: vi.fn((field) => ({
+          value: values[field] ?? '',
+          onChange: vi.fn(),
+          error: null,
+        })),
+      });
+
+      let capturedValues;
+      vi.mocked(DummyEpgUtils.addEPG).mockImplementation((vals) => {
+        capturedValues = vals;
+        return Promise.resolve();
+      });
+
+      render(<EPG {...defaultProps()} />);
+      fireEvent.click(screen.getByText('Create EPG Source'));
+
+      await waitFor(() => {
+        expect(capturedValues?.custom_properties).toEqual({
+          username: 'sd-user',
+          password: 'sd-pass',
+          lineups: ['USA-TEST-1-X', 'USA-TEST-2-X'],
+          fetch_days: 4,
+        });
+        expect(capturedValues).not.toHaveProperty('sd_username');
+        expect(capturedValues).not.toHaveProperty('sd_password');
+        expect(capturedValues).not.toHaveProperty('sd_lineups');
+        expect(capturedValues).not.toHaveProperty('sd_fetch_days');
+      });
+    });
+
+    it('clears custom_properties when submitting a non-Schedules Direct source', async () => {
+      const values = {
+        name: 'XMLTV',
+        source_type: 'xmltv',
+        url: 'http://example.com/epg.xml',
+        api_key: '',
+        sd_username: 'sd-user',
+        sd_password: 'sd-pass',
+        sd_lineups: 'USA-TEST-1-X',
+        sd_fetch_days: 4,
+        is_active: true,
+        refresh_interval: 24,
+        cron_expression: '',
+        priority: 0,
+      };
+      vi.mocked(useForm).mockReturnValueOnce({
+        key: vi.fn(),
+        getValues: vi.fn(() => values),
+        setValues: vi.fn((v) => Object.assign(values, v)),
+        setFieldValue: vi.fn((field, value) => {
+          values[field] = value;
+        }),
+        reset: vi.fn(),
+        submitting: false,
+        onSubmit: vi.fn((h) => (e) => {
+          e?.preventDefault?.();
+          h({ ...values });
+        }),
+        getInputProps: vi.fn((field) => ({
+          value: values[field] ?? '',
+          onChange: vi.fn(),
+          error: null,
+        })),
+      });
+
+      let capturedValues;
+      vi.mocked(DummyEpgUtils.addEPG).mockImplementation((vals) => {
+        capturedValues = vals;
+        return Promise.resolve();
+      });
+
+      render(<EPG {...defaultProps()} />);
+      fireEvent.click(screen.getByText('Create EPG Source'));
+
+      await waitFor(() => {
+        expect(capturedValues.custom_properties).toEqual({});
       });
     });
   });

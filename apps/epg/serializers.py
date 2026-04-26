@@ -1,6 +1,10 @@
 from core.utils import validate_flexible_url
 from rest_framework import serializers
 from .models import EPGSource, EPGData, ProgramData
+from .schedules_direct import (
+    redact_schedules_direct_custom_properties,
+    validate_schedules_direct_custom_properties,
+)
 from apps.channels.models import Channel
 
 class EPGSourceSerializer(serializers.ModelSerializer):
@@ -41,8 +45,62 @@ class EPGSourceSerializer(serializers.ModelSerializer):
         """Return the count of EPG data entries instead of all IDs to prevent large payloads"""
         return obj.epgs.count()
 
+    def validate(self, attrs):
+        source_type = attrs.get(
+            "source_type",
+            getattr(self.instance, "source_type", None),
+        )
+
+        should_validate_sd = (
+            source_type == "schedules_direct"
+            and (
+                self.instance is None
+                or "source_type" in attrs
+                or "custom_properties" in attrs
+            )
+        )
+
+        if should_validate_sd:
+            merged_custom_properties = {}
+            existing_custom_properties = (
+                self.instance.custom_properties
+                if isinstance(getattr(self.instance, "custom_properties", None), dict)
+                else {}
+            )
+            incoming_custom_properties = (
+                attrs["custom_properties"]
+                if isinstance(attrs.get("custom_properties"), dict)
+                else {}
+            )
+            merged_custom_properties.update(existing_custom_properties)
+            merged_custom_properties.update(incoming_custom_properties)
+
+            if (
+                self.instance is not None
+                and "password" in incoming_custom_properties
+                and not incoming_custom_properties.get("password")
+                and existing_custom_properties.get("password")
+            ):
+                merged_custom_properties["password"] = existing_custom_properties[
+                    "password"
+                ]
+
+            normalized, errors = validate_schedules_direct_custom_properties(
+                merged_custom_properties
+            )
+            if errors:
+                raise serializers.ValidationError({"custom_properties": errors})
+
+            attrs["custom_properties"] = normalized
+
+        return attrs
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        if instance.source_type == "schedules_direct":
+            data["custom_properties"] = redact_schedules_direct_custom_properties(
+                data.get("custom_properties")
+            )
         # Derive cron_expression from the linked PeriodicTask's crontab (single source of truth)
         # But first check if we have a transient _cron_expression (from create/update before signal runs)
         cron_expr = ''
@@ -65,6 +123,10 @@ class EPGSourceSerializer(serializers.ModelSerializer):
                 ct = instance.refresh_task.crontab
                 cron_expr = f'{ct.minute} {ct.hour} {ct.day_of_month} {ct.month_of_year} {ct.day_of_week}'
         instance._cron_expression = cron_expr
+        if validated_data.get("source_type") == "schedules_direct":
+            validated_data.setdefault("url", "")
+        elif "source_type" in validated_data:
+            validated_data["custom_properties"] = {}
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()

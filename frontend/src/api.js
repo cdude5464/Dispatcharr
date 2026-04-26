@@ -1418,7 +1418,7 @@ export default class API {
         }
       } else {
         delete payload.file;
-        if (!payload.url) {
+        if (payload.url === undefined) {
           delete payload.url;
         }
         body = payload;

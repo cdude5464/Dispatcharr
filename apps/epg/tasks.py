@@ -4,6 +4,9 @@ import logging
 import gzip
 import html.entities
 import os
+import shutil
+import subprocess
+import tempfile
 import uuid
 import requests
 import time  # Add import for tracking download progress
@@ -25,6 +28,11 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 
 from .models import EPGSource, EPGData, ProgramData
+from .schedules_direct import (
+    build_schedules_direct_config,
+    normalize_schedules_direct_custom_properties,
+    validate_schedules_direct_custom_properties,
+)
 from core.utils import acquire_task_lock, release_task_lock, TaskLockRenewer, send_websocket_update, cleanup_memory, log_system_event
 
 logger = logging.getLogger(__name__)
@@ -316,7 +324,23 @@ def refresh_epg_data(source_id):
             parse_programs_for_source(source)
 
         elif source.source_type == 'schedules_direct':
-            fetch_schedules_direct(source)
+            fetch_success = fetch_schedules_direct(source)
+            if not fetch_success:
+                logger.error(f"Failed to fetch Schedules Direct data for source {source.name}")
+                lock_renewer.stop()
+                release_task_lock('refresh_epg_data', source_id)
+                gc.collect()
+                return
+
+            parse_channels_success = parse_channels_only(source)
+            if not parse_channels_success:
+                logger.error(f"Failed to parse channels for Schedules Direct source {source.name}")
+                lock_renewer.stop()
+                release_task_lock('refresh_epg_data', source_id)
+                gc.collect()
+                return
+
+            parse_programs_for_source(source)
 
         source.save(update_fields=['updated_at'])
         # After successful EPG refresh, evaluate DVR series rules to schedule new episodes
@@ -729,6 +753,12 @@ def fetch_xmltv(source):
         return False
 
 
+def fetch_epg_source_file(source):
+    if source.source_type == 'schedules_direct':
+        return fetch_schedules_direct(source)
+    return fetch_xmltv(source)
+
+
 def extract_compressed_file(file_path, output_path=None, delete_original=False):
     """
     Extracts a compressed file (.gz or .zip) to an XML file.
@@ -882,17 +912,17 @@ def parse_channels_only(source):
             source.file_path = new_path
             source.save(update_fields=['file_path'])
 
-            # If the source has a URL, fetch the data before continuing
-            if source.url:
-                logger.info(f"Fetching new EPG data from URL: {source.url}")
-                fetch_success = fetch_xmltv(source)  # Store the result
+            # Fetch fresh data before continuing
+            if source.source_type == 'schedules_direct' or source.url:
+                logger.info(f"Fetching new EPG data for source type: {source.source_type}")
+                fetch_success = fetch_epg_source_file(source)
 
                 # Only proceed if fetch was successful AND file exists
                 if not fetch_success:
-                    logger.error(f"Failed to fetch EPG data from URL: {source.url}")
+                    logger.error(f"Failed to fetch EPG data for source: {source.name}")
                     # Update status to error
                     source.status = 'error'
-                    source.last_message = f"Failed to fetch EPG data from URL"
+                    source.last_message = f"Failed to fetch EPG data"
                     source.save(update_fields=['status', 'last_message'])
                     # Send error notification
                     send_epg_update(source.id, "parsing_channels", 100, status="error", error="Failed to fetch EPG data")
@@ -911,10 +941,10 @@ def parse_channels_only(source):
                 # Update file_path with the new location
                 file_path = source.file_path
             else:
-                logger.error(f"No URL provided for EPG source {source.name}, cannot fetch new data")
+                logger.error(f"No fetch method available for EPG source {source.name}")
                 # Update status to error
                 source.status = 'error'
-                source.last_message = f"No URL provided, cannot fetch EPG data"
+                source.last_message = f"No fetch method available for EPG data"
                 source.save(update_fields=['updated_at'])
 
         # Initialize process variable for memory tracking only in debug mode
@@ -1617,16 +1647,16 @@ def parse_programs_for_source(epg_source, tvg_id=None):
         if not os.path.exists(file_path):
             logger.error(f"EPG file not found at: {file_path}")
 
-            if epg_source.url:
+            if epg_source.source_type == 'schedules_direct' or epg_source.url:
                 # Update the file path in the database
                 new_path = epg_source.get_cache_file()
                 logger.info(f"Updating file_path from '{file_path}' to '{new_path}'")
                 epg_source.file_path = new_path
                 epg_source.save(update_fields=['file_path'])
-                logger.info(f"Fetching new EPG data from URL: {epg_source.url}")
+                logger.info(f"Fetching new EPG data for source type: {epg_source.source_type}")
 
                 # Fetch new data before continuing
-                fetch_success = fetch_xmltv(epg_source)
+                fetch_success = fetch_epg_source_file(epg_source)
 
                 if not fetch_success:
                     logger.error(f"Failed to fetch EPG data for source: {epg_source.name}")
@@ -1639,11 +1669,11 @@ def parse_programs_for_source(epg_source, tvg_id=None):
                 # Update file_path with the new location
                 file_path = epg_source.extracted_file_path if epg_source.extracted_file_path else epg_source.file_path
             else:
-                logger.error(f"No URL provided for EPG source {epg_source.name}, cannot fetch new data")
+                logger.error(f"No fetch method available for EPG source {epg_source.name}")
                 epg_source.status = 'error'
-                epg_source.last_message = f"No URL provided, cannot fetch EPG data"
+                epg_source.last_message = f"No fetch method available, cannot fetch EPG data"
                 epg_source.save(update_fields=['status', 'last_message'])
-                send_epg_update(epg_source.id, "parsing_programs", 100, status="error", error="No URL provided")
+                send_epg_update(epg_source.id, "parsing_programs", 100, status="error", error="No fetch method available")
                 return False
 
         # SINGLE PASS PARSING: Parse the XML file once and collect all programs in memory
@@ -1882,73 +1912,188 @@ def parse_programs_for_source(epg_source, tvg_id=None):
             process = None
 def fetch_schedules_direct(source):
     logger.info(f"Fetching Schedules Direct data from source: {source.name}")
+    custom_properties = normalize_schedules_direct_custom_properties(
+        source.custom_properties
+    )
+    _, errors = validate_schedules_direct_custom_properties(custom_properties)
+    if errors:
+        error_message = "; ".join(errors.values())
+        source.status = EPGSource.STATUS_ERROR
+        source.last_message = error_message
+        source.save(update_fields=["status", "last_message"])
+        send_epg_update(
+            source.id,
+            "downloading",
+            100,
+            status="error",
+            error=error_message,
+        )
+        return False
+
+    grabber = shutil.which("tv_grab_zz_sdjson")
+    if not grabber:
+        error_message = (
+            "Schedules Direct grabber not installed. Rebuild the Dispatcharr image "
+            "with the xmltv-util package."
+        )
+        source.status = EPGSource.STATUS_ERROR
+        source.last_message = error_message
+        source.save(update_fields=["status", "last_message"])
+        send_epg_update(
+            source.id,
+            "downloading",
+            100,
+            status="error",
+            error=error_message,
+        )
+        return False
+
+    cache_dir = os.path.join(settings.MEDIA_ROOT, "cached_epg")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    cache_path = os.path.join(cache_dir, f"{source.id}.sd.cache")
+    tmp_output_path = os.path.join(cache_dir, f"{source.id}.sd.xml.new")
+    xml_output_path = os.path.join(cache_dir, f"{source.id}.xml")
+    config_path = None
+
     try:
-        # Get default user agent from settings
-        stream_settings = CoreSettings.get_stream_settings()
-        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101 Firefox/138.0"  # Fallback default
-        default_user_agent_id = stream_settings.get('default_user_agent')
+        config_content = build_schedules_direct_config(custom_properties, cache_path)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+            prefix=f"{source.id}.",
+            suffix=".sd.conf",
+            dir=cache_dir,
+        ) as config_file:
+            config_path = config_file.name
+            config_file.write(config_content)
+        os.chmod(config_path, 0o600)
 
-        if default_user_agent_id:
-            try:
-                user_agent_obj = UserAgent.objects.filter(id=int(default_user_agent_id)).first()
-                if user_agent_obj and user_agent_obj.user_agent:
-                    user_agent = user_agent_obj.user_agent
-                    logger.debug(f"Using default user agent: {user_agent}")
-            except (ValueError, Exception) as e:
-                logger.warning(f"Error retrieving default user agent, using fallback: {e}")
+        if os.path.exists(tmp_output_path):
+            os.remove(tmp_output_path)
 
-        api_url = ''
-        headers = {
-            'Content-Type': 'application/json',
-            'Authorization': f'Bearer {source.api_key}',
-            'User-Agent': user_agent
-        }
-        logger.debug(f"Requesting subscriptions from Schedules Direct using URL: {api_url}")
-        response = requests.get(api_url, headers=headers, timeout=30)
-        response.raise_for_status()
-        subscriptions = response.json()
-        logger.debug(f"Fetched subscriptions: {subscriptions}")
+        source.status = EPGSource.STATUS_FETCHING
+        source.last_message = None
+        source.save(update_fields=["status", "last_message"])
+        send_epg_update(source.id, "downloading", 0)
 
-        for sub in subscriptions:
-            tvg_id = sub.get('stationID')
-            logger.debug(f"Processing subscription for tvg_id: {tvg_id}")
-            schedules_url = f"/schedules/{tvg_id}"
-            logger.debug(f"Requesting schedules from URL: {schedules_url}")
-            sched_response = requests.get(schedules_url, headers=headers, timeout=30)
-            sched_response.raise_for_status()
-            schedules = sched_response.json()
-            logger.debug(f"Fetched schedules: {schedules}")
+        command = [
+            grabber,
+            "--config-file",
+            config_path,
+            "--output",
+            tmp_output_path,
+            "--days",
+            str(custom_properties["fetch_days"]),
+            "--quiet",
+        ]
 
-            epg_data, created = EPGData.objects.get_or_create(
-                tvg_id=tvg_id,
-                defaults={'name': tvg_id}
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            error_message = (
+                "Schedules Direct fetch failed"
+                + (f": {details.splitlines()[-1]}" if details else ".")
             )
-            if created:
-                logger.info(f"Created new EPGData for tvg_id '{tvg_id}'.")
-            else:
-                logger.debug(f"Found existing EPGData for tvg_id '{tvg_id}'.")
+            source.status = EPGSource.STATUS_ERROR
+            source.last_message = error_message
+            source.save(update_fields=["status", "last_message"])
+            send_epg_update(
+                source.id,
+                "downloading",
+                100,
+                status="error",
+                error=error_message,
+            )
+            if os.path.exists(tmp_output_path):
+                os.remove(tmp_output_path)
+            return False
 
-            for sched in schedules.get('schedules', []):
-                title = sched.get('title', 'No Title')
-                desc = sched.get('description', '')
-                start_time = parse_schedules_direct_time(sched.get('startTime'))
-                end_time = parse_schedules_direct_time(sched.get('endTime'))
-                obj, created = ProgramData.objects.update_or_create(
-                    epg=epg_data,
-                    start_time=start_time,
-                    title=title,
-                    defaults={
-                        'end_time': end_time,
-                        'description': desc,
-                        'sub_title': ''
-                    }
-                )
-                if created:
-                    logger.info(f"Created ProgramData '{title}' for tvg_id '{tvg_id}'.")
-                else:
-                    logger.info(f"Updated ProgramData '{title}' for tvg_id '{tvg_id}'.")
+        if not os.path.exists(tmp_output_path) or os.path.getsize(tmp_output_path) == 0:
+            error_message = "Schedules Direct fetch did not produce an XMLTV file."
+            source.status = EPGSource.STATUS_ERROR
+            source.last_message = error_message
+            source.save(update_fields=["status", "last_message"])
+            send_epg_update(
+                source.id,
+                "downloading",
+                100,
+                status="error",
+                error=error_message,
+            )
+            return False
+
+        with open(tmp_output_path, "rb") as output_file:
+            header = output_file.read(256)
+        if b"<?xml" not in header and b"<tv" not in header:
+            error_message = "Schedules Direct fetch output was not valid XMLTV."
+            source.status = EPGSource.STATUS_ERROR
+            source.last_message = error_message
+            source.save(update_fields=["status", "last_message"])
+            send_epg_update(
+                source.id,
+                "downloading",
+                100,
+                status="error",
+                error=error_message,
+            )
+            os.remove(tmp_output_path)
+            return False
+
+        os.replace(tmp_output_path, xml_output_path)
+        source.file_path = xml_output_path
+        source.extracted_file_path = None
+        source.status = EPGSource.STATUS_PARSING
+        source.last_message = (
+            f"Fetched {len(custom_properties['lineups'])} lineup(s) from "
+            f"Schedules Direct for {custom_properties['fetch_days']} day(s)"
+        )
+        source.save(
+            update_fields=[
+                "file_path",
+                "extracted_file_path",
+                "status",
+                "last_message",
+            ]
+        )
+        send_epg_update(source.id, "downloading", 100, status="success")
+        return True
+    except subprocess.TimeoutExpired:
+        error_message = "Schedules Direct fetch timed out."
     except Exception as e:
-        logger.error(f"Error fetching Schedules Direct data from {source.name}: {e}", exc_info=True)
+        logger.error(
+            f"Error fetching Schedules Direct data from {source.name}: {e}",
+            exc_info=True,
+        )
+        error_message = f"Schedules Direct fetch failed: {e}"
+    finally:
+        if config_path and os.path.exists(config_path):
+            try:
+                os.remove(config_path)
+            except OSError:
+                logger.warning(
+                    f"Failed to remove temporary Schedules Direct config {config_path}"
+                )
+
+    source.status = EPGSource.STATUS_ERROR
+    source.last_message = error_message
+    source.save(update_fields=["status", "last_message"])
+    send_epg_update(
+        source.id,
+        "downloading",
+        100,
+        status="error",
+        error=error_message,
+    )
+    if os.path.exists(tmp_output_path):
+        os.remove(tmp_output_path)
+    return False
 
 
 # -------------------------------

@@ -22,6 +22,7 @@ from .utils import detect_stream_type, get_logger
 from .redis_keys import RedisKeys
 from .constants import ChannelState, EventType, StreamType, ChannelMetadataField, TS_PACKET_SIZE
 from .config_helper import ConfigHelper
+from .state_utils import should_mark_channel_error
 from .url_utils import get_alternate_streams, get_stream_info_for_switch, get_stream_object
 
 logger = get_logger()
@@ -415,29 +416,25 @@ class StreamManager:
                     metadata_key = RedisKeys.channel_metadata(self.channel_id)
                     owner_key = RedisKeys.channel_owner(self.channel_id)
                     current_owner = self.buffer.redis_client.get(owner_key)
-
-                    is_owner = (
-                        current_owner
-                        and self.worker_id
-                        and current_owner == self.worker_id
+                    current_state_bytes = self.buffer.redis_client.hget(
+                        metadata_key, ChannelMetadataField.STATE
                     )
-                    no_owner = current_owner is None
-
-                    should_update = is_owner
-                    if not should_update and no_owner:
-                        current_state_bytes = self.buffer.redis_client.hget(
-                            metadata_key, ChannelMetadataField.STATE
+                    should_update, is_owner, current_owner, current_state = (
+                        should_mark_channel_error(
+                            current_owner=current_owner,
+                            worker_id=self.worker_id,
+                            current_state=current_state_bytes,
                         )
-                        current_state = (
-                            current_state_bytes
-                            if current_state_bytes else None
+                    )
+                    if (
+                        not should_update
+                        and current_owner is None
+                        and current_state
+                    ):
+                        logger.info(
+                            f"Channel {self.channel_id} has no owner but "
+                            f"state is {current_state} - skipping ERROR update"
                         )
-                        should_update = current_state in ChannelState.PRE_ACTIVE
-                        if not should_update and current_state:
-                            logger.info(
-                                f"Channel {self.channel_id} has no owner but "
-                                f"state is {current_state} — skipping ERROR update"
-                            )
 
                     if should_update:
                         if self.tried_stream_ids and len(self.tried_stream_ids) > 0:

@@ -26,6 +26,10 @@ ENV VIRTUAL_ENV=/dispatcharrpy
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 WORKDIR /app
 
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xmltv-util && \
+    rm -rf /var/lib/apt/lists/*
+
 # Copy application code
 COPY . /app
 # Copy nginx configuration

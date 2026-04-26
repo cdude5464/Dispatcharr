@@ -2,6 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   TextInput,
+  PasswordInput,
   Button,
   Checkbox,
   Modal,
@@ -29,6 +30,10 @@ const EPG = ({ epg = null, isOpen, onClose }) => {
       source_type: 'xmltv',
       url: '',
       api_key: '',
+      sd_username: '',
+      sd_password: '',
+      sd_lineups: '',
+      sd_fetch_days: 2,
       is_active: true,
       refresh_interval: 24,
       cron_expression: '',
@@ -42,7 +47,7 @@ const EPG = ({ epg = null, isOpen, onClose }) => {
   });
 
   const onSubmit = async () => {
-    const values = form.getValues();
+    const values = { ...form.getValues() };
 
     // Determine which schedule type is active based on field values
     const hasCronExpression =
@@ -54,6 +59,30 @@ const EPG = ({ epg = null, isOpen, onClose }) => {
     } else {
       values.cron_expression = '';
     }
+
+    if (values.source_type === 'schedules_direct') {
+      const lineups = (values.sd_lineups || '')
+        .split(',')
+        .map((lineup) => lineup.trim())
+        .filter(Boolean);
+
+      values.custom_properties = {
+        ...(epg?.custom_properties || {}),
+        username: values.sd_username?.trim() || '',
+        password: values.sd_password || '',
+        lineups,
+        fetch_days:
+          Number(values.sd_fetch_days) > 0 ? Number(values.sd_fetch_days) : 2,
+      };
+      values.url = '';
+    } else {
+      values.custom_properties = {};
+    }
+
+    delete values.sd_username;
+    delete values.sd_password;
+    delete values.sd_lineups;
+    delete values.sd_fetch_days;
 
     if (epg?.id) {
       // Validate that we have a valid EPG object before updating
@@ -77,11 +106,18 @@ const EPG = ({ epg = null, isOpen, onClose }) => {
 
   useEffect(() => {
     if (epg) {
+      const customProps = epg.custom_properties || {};
       const values = {
         name: epg.name,
         source_type: epg.source_type,
         url: epg.url,
         api_key: epg.api_key,
+        sd_username: customProps.username || '',
+        sd_password: '',
+        sd_lineups: Array.isArray(customProps.lineups)
+          ? customProps.lineups.join(', ')
+          : customProps.lineups || '',
+        sd_fetch_days: customProps.fetch_days || 2,
         is_active: epg.is_active,
         refresh_interval: epg.refresh_interval,
         cron_expression: epg.cron_expression || '',
@@ -171,24 +207,55 @@ const EPG = ({ epg = null, isOpen, onClose }) => {
 
             {/* Right Column */}
             <Stack gap="md" style={{ flex: 1 }}>
-              <TextInput
-                id="url"
-                name="url"
-                label="URL"
-                description="Direct URL to the XMLTV file or API endpoint"
-                {...form.getInputProps('url')}
-                key={form.key('url')}
-              />
+              {sourceType === 'xmltv' && (
+                <TextInput
+                  id="url"
+                  name="url"
+                  label="URL"
+                  description="Direct URL to the XMLTV file or API endpoint"
+                  {...form.getInputProps('url')}
+                  key={form.key('url')}
+                />
+              )}
 
               {sourceType === 'schedules_direct' && (
-                <TextInput
-                  id="api_key"
-                  name="api_key"
-                  label="API Key"
-                  description="API key for services that require authentication"
-                  {...form.getInputProps('api_key')}
-                  key={form.key('api_key')}
-                />
+                <>
+                  <TextInput
+                    id="sd_username"
+                    name="sd_username"
+                    label="Username"
+                    description="Schedules Direct account username"
+                    {...form.getInputProps('sd_username')}
+                    key={form.key('sd_username')}
+                  />
+
+                  <PasswordInput
+                    id="sd_password"
+                    name="sd_password"
+                    label="Password"
+                    description="Schedules Direct account password"
+                    {...form.getInputProps('sd_password')}
+                    key={form.key('sd_password')}
+                  />
+
+                  <TextInput
+                    id="sd_lineups"
+                    name="sd_lineups"
+                    label="Lineups"
+                    description="Comma-separated Schedules Direct lineup IDs"
+                    {...form.getInputProps('sd_lineups')}
+                    key={form.key('sd_lineups')}
+                  />
+
+                  <NumberInput
+                    min={1}
+                    max={21}
+                    label="Fetch Days"
+                    description="How many days of guide data to fetch from Schedules Direct"
+                    {...form.getInputProps('sd_fetch_days')}
+                    key={form.key('sd_fetch_days')}
+                  />
+                </>
               )}
 
               <NumberInput
